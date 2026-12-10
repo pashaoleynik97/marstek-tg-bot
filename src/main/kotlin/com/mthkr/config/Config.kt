@@ -12,6 +12,8 @@ data class AppConfig(
     val inverter: InverterConfig,
     val database: DatabaseConfig = DatabaseConfig(),
     val forecast: ForecastConfig = ForecastConfig(),
+    /** Optional Home Assistant MQTT publishing; absent or disabled = off. */
+    val mqtt: MqttConfig? = null,
     /** IANA zone used for stats day boundaries and HH:mm times. */
     val timezone: String = "Europe/Kyiv"
 )
@@ -45,6 +47,28 @@ data class ForecastConfig(
 )
 
 @Serializable
+data class MqttConfig(
+    val enabled: Boolean = false,
+    val host: String,
+    val port: Int = 1883,
+    val username: String? = null,
+    val password: String? = null,
+    @SerialName("client-id") val clientId: String = "marstek-tg-bot",
+    @SerialName("base-topic") val baseTopic: String = "marstek-bot",
+    @SerialName("discovery-prefix") val discoveryPrefix: String = "homeassistant",
+    /** HA builds entity ids from it (e.g. "Inverter" -> sensor.inverter_battery). */
+    @SerialName("device-name") val deviceName: String = "Inverter",
+    @SerialName("state-interval-seconds") val stateIntervalSeconds: Long = 30,
+    @SerialName("stats-interval-seconds") val statsIntervalSeconds: Long = 300,
+) {
+    /** Never expose the password (e.g. in logs). */
+    override fun toString(): String =
+        "MqttConfig(enabled=$enabled, host=$host, port=$port, username=$username, password=${if (password == null) "null" else "***"}, " +
+            "clientId=$clientId, baseTopic=$baseTopic, discoveryPrefix=$discoveryPrefix, deviceName=$deviceName, " +
+            "stateIntervalSeconds=$stateIntervalSeconds, statsIntervalSeconds=$statsIntervalSeconds)"
+}
+
+@Serializable
 data class DatabaseConfig(
     @SerialName("db-path") val dbPath: String = "data/grid_state.db"
 )
@@ -63,6 +87,8 @@ data class MarstekConfig(
     @SerialName("poll-interval-seconds") val pollIntervalSeconds: Long = 30
 )
 
+fun parseConfig(text: String): AppConfig = Yaml.default.decodeFromString(AppConfig.serializer(), text)
+
 fun loadConfig(path: String): AppConfig {
     val file = File(path)
     if (!file.exists()) {
@@ -70,7 +96,7 @@ fun loadConfig(path: String): AppConfig {
         System.exit(1)
     }
     return try {
-        Yaml.default.decodeFromString(AppConfig.serializer(), file.readText())
+        parseConfig(file.readText())
     } catch (e: Exception) {
         System.err.println("Failed to parse config file: ${e.message}")
         System.exit(1)

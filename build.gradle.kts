@@ -31,6 +31,7 @@ dependencies {
     implementation("com.charleskorn.kaml:kaml:0.57.0")
     implementation("org.slf4j:slf4j-simple:2.0.12")
     implementation("org.xerial:sqlite-jdbc:3.47.1.0")
+    implementation("org.eclipse.paho:org.eclipse.paho.client.mqttv3:1.2.5")
     testImplementation(kotlin("test"))
 }
 
@@ -59,5 +60,6 @@ tasks.shadowJar {
     archiveClassifier.set("all")
     manifest {
         attributes["Main-Class"] = "com.mthkr.MainKt"
+        attributes["Implementation-Version"] = project.version.toString()
     }
 }

@@ -31,6 +31,7 @@ class InverterMonitor(
     private val pollIntervalSeconds: Long,
     private val gridVoltageThreshold: Double,
     private val sampleRecorder: BatterySampleRecorder? = null,
+    private val listeners: List<MonitorListener> = emptyList(),
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private val log = LoggerFactory.getLogger(InverterMonitor::class.java)
@@ -39,6 +40,8 @@ class InverterMonitor(
     @Volatile private var latestSnapshot: InverterSnapshot? = null
     /** Confirmed grid state; initialised from the DB so restarts can detect changes made while offline. */
     @Volatile private var confirmedState: GridState? = null
+    /** Start of the current outage while [confirmedState] is DISCONNECTED, else null. */
+    @Volatile private var outageSince: Long? = null
     private var currentInterval: GridInterval? = null
     private var candidateState: GridState? = null
     private var candidateSince: Long = 0
@@ -75,6 +78,8 @@ class InverterMonitor(
                             "Could not get data from the inverter dongle, even after re-pairing.\n" +
                             "Retrying every ${RECONNECT_RETRY_MS / 1000}s."
                     )
+                    val now = clock()
+                    notifyListeners { it.onInverterConnectionLost(now) }
                 }
                 return RECONNECT_RETRY_MS
             }
@@ -82,6 +87,8 @@ class InverterMonitor(
             if (connectionAlertSent) {
                 connectionAlertSent = false
                 notifier.send("✅ Inverter connection restored")
+                val now = clock()
+                notifyListeners { it.onInverterConnectionRestored(now) }
             }
         }
 
@@ -97,11 +104,13 @@ class InverterMonitor(
     }
 
     internal fun onSnapshot(snapshot: InverterSnapshot, now: Long) {
-        latestSnapshot = snapshot.copy(timestamp = now)
+        val stamped = snapshot.copy(timestamp = now)
+        latestSnapshot = stamped
         if (!initialized) {
             initialized = true
             currentInterval = repository.findLast()
             confirmedState = currentInterval?.state
+            if (confirmedState == GridState.DISCONNECTED) outageSince = repository.findOutageStart()
             lastNotifiedSocThreshold = (snapshot.batterySoc / 10) * 10
             log.info("Last stored inverter grid state: {}", confirmedState)
         }
@@ -133,6 +142,8 @@ class InverterMonitor(
 
         handleBatteryThresholds(snapshot.batterySoc)
         sampleRecorder?.onSnapshot(snapshot, confirmedState, now)
+        val state = confirmedState
+        notifyListeners { it.onSnapshot(stamped, state, now) }
     }
 
     private fun recordObservation(state: GridState, now: Long, soc: Int) {
@@ -156,14 +167,16 @@ class InverterMonitor(
         // How long the previous state lasted = since the last time the new state was seen.
         val lastSeenNewState = repository.findLastEnd(newState)
         currentInterval = repository.insert(newState, since, now, soc)
+        outageSince = if (newState == GridState.DISCONNECTED) since else null
         confirmedState = newState
 
         if (previous == null) return // first ever record — nothing to compare against
 
+        val previousStateDurationMs = lastSeenNewState?.let { since - it }
         when (newState) {
             GridState.DISCONNECTED -> {
                 lastNotifiedSocThreshold = (soc / 10) * 10
-                val durationLine = lastSeenNewState?.let { "\n⏱ Electricity was available for ${formatHms(since - it)}" } ?: ""
+                val durationLine = previousStateDurationMs?.let { "\n⏱ Electricity was available for ${formatHms(it)}" } ?: ""
                 notifier.sendWithPhoto(
                     "⚡ POWER OUTAGE DETECTED\n" +
                         "Grid connection lost!\n" +
@@ -174,7 +187,7 @@ class InverterMonitor(
             }
             GridState.CONNECTED -> {
                 lastNotifiedSocThreshold = null
-                val durationLine = lastSeenNewState?.let { "\n⏱ Outage was for ${formatHms(since - it)}" } ?: ""
+                val durationLine = previousStateDurationMs?.let { "\n⏱ Outage was for ${formatHms(it)}" } ?: ""
                 notifier.sendWithPhoto(
                     "✅ GRID RESTORED\n" +
                         "Power is back!\n" +
@@ -184,6 +197,7 @@ class InverterMonitor(
                 )
             }
         }
+        notifyListeners { it.onGridTransition(newState, previous, since, soc, previousStateDurationMs) }
     }
 
     private fun handleBatteryThresholds(soc: Int) {
@@ -195,6 +209,18 @@ class InverterMonitor(
             log.info("Battery threshold crossed: {}% (was {}%)", threshold, last)
             lastNotifiedSocThreshold = threshold
             notifier.send("🔋 Battery at $threshold%\nRunning on battery power.")
+            val now = clock()
+            notifyListeners { it.onBatteryThreshold(threshold, soc, now) }
+        }
+    }
+
+    private inline fun notifyListeners(call: (MonitorListener) -> Unit) {
+        for (listener in listeners) {
+            try {
+                call(listener)
+            } catch (e: Exception) {
+                log.warn("Monitor listener {} failed: {}", listener::class.simpleName, e.message, e)
+            }
         }
     }
 
@@ -203,6 +229,9 @@ class InverterMonitor(
         latestSnapshot?.takeIf { clock() - it.timestamp <= SNAPSHOT_MAX_AGE_MS }
 
     fun getGridState(): GridState? = confirmedState
+
+    /** Start of the ongoing outage (epoch ms) while the confirmed state is DISCONNECTED, else null. */
+    fun getOutageSince(): Long? = outageSince.takeIf { confirmedState == GridState.DISCONNECTED }
 
     private fun formatHms(millis: Long): String {
         val totalSeconds = maxOf(0L, millis / 1000)

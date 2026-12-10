@@ -9,11 +9,16 @@ import com.mthkr.db.BotOnlineRepository
 import com.mthkr.db.InverterStateRepository
 import com.mthkr.forecast.BatterySampleRecorder
 import com.mthkr.forecast.ForecastService
+import com.mthkr.ha.HaMqttPublisher
+import com.mthkr.ha.HaPayloads
+import com.mthkr.ha.HaTopics
+import com.mthkr.ha.PahoMqttConnection
 import com.mthkr.inverter.InverterConnection
 import com.mthkr.marstek.MarstekClient
 import com.mthkr.monitor.InverterMonitor
 import com.mthkr.monitor.gapToleranceMs
 import com.mthkr.notifications.Notifier
+import com.mthkr.stats.StatsPeriod
 import com.mthkr.stats.StatsService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -98,6 +103,34 @@ fun main(args: Array<String>) {
 
     val notifier = Notifier(bot = bot, chatIds = chatIds)
 
+    // Bot downtime since the last run (null on first launch); used by Telegram and the HA bot_online event.
+    val startedAt = System.currentTimeMillis()
+    val lastOnline = botOnlineRepository.getLastOnlineTimestamp()
+    val offlineDurationMs = lastOnline?.let { startedAt - it }
+
+    val mqttConfig = config.mqtt?.takeIf { it.enabled }
+    val haPublisher = mqttConfig?.let { mqtt ->
+        val topics = HaTopics(mqtt.baseTopic, mqtt.discoveryPrefix)
+        HaMqttPublisher(
+            config = mqtt,
+            zone = zone,
+            version = Main::class.java.`package`?.implementationVersion ?: "dev",
+            connection = PahoMqttConnection(mqtt, willTopic = topics.availability, willPayload = "offline"),
+            snapshotProvider = { inverterMonitor?.getLatestSnapshot() },
+            gridStateProvider = { inverterMonitor?.getGridState() },
+            outageSinceProvider = { inverterMonitor?.getOutageSince() },
+            statsProvider = {
+                HaPayloads.statsValues(
+                    statsService.report(StatsPeriod.TODAY),
+                    statsService.report(StatsPeriod.WEEK),
+                    statsService.report(StatsPeriod.MONTH),
+                )
+            },
+            forecastProvider = { forecastService.estimate() },
+            offlineDurationMs = offlineDurationMs,
+        )
+    }
+
     val monitor = InverterMonitor(
         source = inverterConnection,
         notifier = notifier,
@@ -109,7 +142,8 @@ fun main(args: Array<String>) {
             intervalMs = forecastConfig.sampleIntervalMinutes * 60_000L,
             retentionMs = forecastConfig.retentionDays * 86_400_000L,
             gridVoltageThreshold = inverterConfig.gridVoltageThreshold
-        )
+        ),
+        listeners = listOfNotNull(haPublisher)
     )
     inverterMonitor = monitor
 
@@ -130,16 +164,18 @@ fun main(args: Array<String>) {
     log.info("Timezone: {}", zone)
     log.info("Forecast: battery {} Wh, cutoff {}%", forecastConfig.batteryCapacityWh, forecastConfig.cutoffSoc)
     log.info("Notification targets: {}", chatIds)
+    log.info(
+        "Home Assistant MQTT: {}",
+        mqttConfig?.let { "${it.host}:${it.port}, base topic '${it.baseTopic}', discovery '${it.discoveryPrefix}'" } ?: "disabled"
+    )
 
-    val now = System.currentTimeMillis()
-    val lastOnline = botOnlineRepository.getLastOnlineTimestamp()
-    val startupMessage = if (lastOnline == null) {
+    val startupMessage = if (offlineDurationMs == null) {
         "Bot is online now. First launch!"
     } else {
-        "Bot is online now. Offline duration: ${formatOfflineDuration(now - lastOnline)}"
+        "Bot is online now. Offline duration: ${formatOfflineDuration(offlineDurationMs)}"
     }
     notifier.send(startupMessage)
-    botOnlineRepository.updateTimestamp(now)
+    botOnlineRepository.updateTimestamp(startedAt)
 
     val scope = CoroutineScope(Dispatchers.IO)
 
@@ -155,6 +191,11 @@ fun main(args: Array<String>) {
     }
 
     monitor.start(scope)
+
+    haPublisher?.let { publisher ->
+        publisher.start(scope)
+        Runtime.getRuntime().addShutdownHook(Thread({ publisher.shutdown() }, "mqtt-shutdown"))
+    }
 
     runBlocking {
         bot.startPolling()
