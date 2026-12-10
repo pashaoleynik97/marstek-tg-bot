@@ -20,6 +20,14 @@ private const val NOT_REACHABLE = "⚠️ Inverter not reachable (no fresh data 
 /** Usable Wh per 1 % SoC and whether it was learned from history (else config). */
 private data class Capacity(val whPerPercent: Double, val learned: Boolean)
 
+/**
+ * Structured forecast (same numbers as the Telegram "Smart forecast" reply).
+ * [smart] = based on the learned hourly profile; false = constant-load estimate from the current drain.
+ */
+data class ForecastResult(val timeLeftMs: Long, val capped: Boolean, val avgW: Double, val smart: Boolean)
+
+private class SmartEstimate(val estimate: Estimate, val days: Int, val capacity: Capacity)
+
 /** Builds the Forecast menu replies (Current usage / Smart forecast). All drain values are DC battery power. */
 class ForecastService(
     private val repository: BatterySampleRepository,
@@ -42,10 +50,8 @@ class ForecastService(
         val now = clock()
         val drain = snapshot.batteryDischargeW
         val header = "Current usage: ${loadText(snapshot)}"
-        if (drain <= 0.0) return "$header\n🌤 Battery is not discharging right now."
-        val capacity = capacity(repository.findSince(now - capacityWindowMs), now)
-        val energy = ForecastCalculator.availableWh(snapshot.batterySoc, config.cutoffSoc, capacity.whPerPercent)
-        val estimate = ForecastCalculator.constantLoad(energy, drain)!!
+        val estimate = constantEstimate(snapshot, now)
+            ?: return "$header\n🌤 Battery is not discharging right now."
         return "$header\nBattery drain: ${drain.roundToInt()} W\n${estimateLines(estimate, now)}"
     }
 
@@ -53,21 +59,47 @@ class ForecastService(
         val snapshot = snapshotProvider() ?: return NOT_REACHABLE
         noForecastReason(snapshot)?.let { return it }
         val now = clock()
-        val samples = repository.findSince(now - retentionMs)
-        val profile = ForecastCalculator.hourlyProfile(samples, now, profileHalfLifeMs, zone)
+        val smart = smartEstimate(snapshot, now)
             ?: return "Smart forecast: no history yet, using current usage.\n\n${currentUsage()}"
+        val estimate = smart.estimate
+        val days = smart.days
+        val source = if (smart.capacity.learned) "learned" else "config"
+        return "Smart forecast based on $days ${if (days == 1) "day" else "days"} data.\n" +
+            estimateLines(estimate, now) + "\n" +
+            "Avg drain ${estimate.avgW.roundToInt()} W · ${smart.capacity.whPerPercent.roundToInt()} Wh/% ($source)"
+    }
 
+    /**
+     * The estimate behind [smartForecast] (or its current-usage fallback without history).
+     * Null when there is no forecast: no fresh data, grid connected/unknown, at cutoff, or not discharging without history.
+     */
+    fun estimate(): ForecastResult? {
+        val snapshot = snapshotProvider() ?: return null
+        if (noForecastReason(snapshot) != null) return null
+        val now = clock()
+        smartEstimate(snapshot, now)?.estimate?.let { return ForecastResult(it.timeLeftMs, it.capped, it.avgW, smart = true) }
+        return constantEstimate(snapshot, now)?.let { ForecastResult(it.timeLeftMs, it.capped, it.avgW, smart = false) }
+    }
+
+    /** Constant-load estimate from the live DC drain; null when not discharging. */
+    private fun constantEstimate(snapshot: InverterSnapshot, now: Long): Estimate? {
+        val drain = snapshot.batteryDischargeW
+        if (drain <= 0.0) return null
+        val capacity = capacity(repository.findSince(now - capacityWindowMs), now)
+        val energy = ForecastCalculator.availableWh(snapshot.batterySoc, config.cutoffSoc, capacity.whPerPercent)
+        return ForecastCalculator.constantLoad(energy, drain)
+    }
+
+    /** Profile-based estimate; null when there is no history yet. */
+    private fun smartEstimate(snapshot: InverterSnapshot, now: Long): SmartEstimate? {
+        val samples = repository.findSince(now - retentionMs)
+        val profile = ForecastCalculator.hourlyProfile(samples, now, profileHalfLifeMs, zone) ?: return null
         val capacity = capacity(samples, now)
         val energy = ForecastCalculator.availableWh(snapshot.batterySoc, config.cutoffSoc, capacity.whPerPercent)
         val recent = ForecastCalculator.clean(samples).filter { now - it.ts <= RECENT_WINDOW_MS }.map { it.dischargeW } +
             snapshot.batteryDischargeW
         val estimate = ForecastCalculator.simulate(now, energy, recent.average(), profile, zone)
-
-        val days = ForecastCalculator.daysOfData(samples, zone)
-        val source = if (capacity.learned) "learned" else "config"
-        return "Smart forecast based on $days ${if (days == 1) "day" else "days"} data.\n" +
-            estimateLines(estimate, now) + "\n" +
-            "Avg drain ${estimate.avgW.roundToInt()} W · ${capacity.whPerPercent.roundToInt()} Wh/% ($source)"
+        return SmartEstimate(estimate, ForecastCalculator.daysOfData(samples, zone), capacity)
     }
 
     private fun capacity(samples: List<BatterySample>, now: Long): Capacity {

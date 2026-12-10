@@ -7,6 +7,7 @@ A Kotlin-based Telegram bot that monitors:
 - a **Marstek Venus-A** home battery via its Local UDP Open API — shown in `/status`.
 
 Commands: `/status`, `/stats` (outage summary / statistics), `/menu` (button bar).
+Optionally publishes the inverter data to **Home Assistant** over MQTT (see [Home Assistant (MQTT)](#home-assistant-mqtt)).
 
 ---
 
@@ -87,6 +88,12 @@ marstek:
 
 database:
   db-path: "data/grid_state.db" # optional
+
+mqtt:                           # optional, see "Home Assistant (MQTT)"
+  enabled: true
+  host: "192.168.1.10"
+  username: "inverter-bot"
+  password: "change-me"
 ```
 
 > `config.yml` is gitignored — never commit it.
@@ -161,6 +168,102 @@ If the grid state changed while the bot was down, the transition is reported on 
 
 ---
 
+## Home Assistant (MQTT)
+
+The bot is the only process that can read the inverter (the EyBond dongle allows one local client), so it
+republishes the data to the MQTT broker Home Assistant uses, with **MQTT Discovery**: HA creates the device and its
+entities automatically. Publish only — the bot subscribes to nothing except HA's birth topic.
+
+### Setup
+
+1. In HA: Mosquitto broker app + MQTT integration (discovery prefix `homeassistant`, the default).
+2. Create an HA user / MQTT login for the bot.
+3. Add to `config.yml` (all keys except `host` are optional; defaults shown):
+
+```yaml
+mqtt:
+  enabled: true                    # default false
+  host: "192.168.1.10"
+  port: 1883
+  username: "inverter-bot"
+  password: "change-me"            # never logged; config.yml is gitignored
+  client-id: "marstek-tg-bot"
+  base-topic: "marstek-bot"
+  discovery-prefix: "homeassistant"
+  device-name: "Inverter"          # entity ids: binary_sensor.inverter_grid, sensor.inverter_battery, ...
+  state-interval-seconds: 30
+  stats-interval-seconds: 300
+```
+
+Without the `mqtt:` section (or with `enabled: false`) the bot behaves exactly as before. If the broker is down at
+startup, the bot runs normally and keeps retrying every 30 s; after the first connect it reconnects automatically,
+buffering up to 100 messages (events) while disconnected.
+
+### Topics
+
+| Topic | Retained | QoS | Content |
+|---|---|---|---|
+| `<base>/availability` | yes | 1 | `online` / `offline` (last will; `offline` on clean shutdown) |
+| `<base>/inverter/availability` | yes | 1 | `online` while inverter data is fresh (< 60 s), else `offline` |
+| `<base>/inverter/state` | yes | 0 | live state JSON, every `state-interval-seconds` and on grid transitions |
+| `<base>/inverter/event` | no | 1 | event JSON (`event_type` + fields) |
+| `<base>/stats` | yes | 0 | stats + forecast JSON, every `stats-interval-seconds` and on grid transitions |
+| `<prefix>/device/marstek_tg_bot_inverter/config` | yes | 1 | device discovery |
+
+On every (re)connect and whenever HA publishes `online` to `<prefix>/status`, discovery and the current state are
+republished. Timestamps are ISO-8601 with offset in the configured `timezone`; unknown values are `null`
+(the entity shows *unknown*).
+
+Example state:
+
+```json
+{"ts":"2026-12-10T19:42:10+02:00","grid":"ON","battery_soc":78,"mode":"LINE","grid_voltage":229.8,
+ "grid_frequency":50.0,"load_power":412,"pv_power":0,"battery_voltage":52.4,"battery_current":-7.9,
+ "battery_power":-414,"inverter_temp":34,"dc_temp":31,"outage_since":null}
+```
+
+`battery_power` = V·I (negative = discharging); `load_power` is `null` when the inverter reports 0xFFFF (usual on grid).
+
+### Entities (device "Inverter")
+
+| Entity | Source | Notes |
+|---|---|---|
+| `binary_sensor.inverter_grid` | state | device class power, ON = grid present (debounced) |
+| `sensor.inverter_battery` | state | % |
+| `sensor.inverter_mode` | state | enum: POWER_ON, STANDBY, LINE, BATTERY, UNKNOWN |
+| `sensor.inverter_grid_voltage`, `sensor.inverter_load_power`, `sensor.inverter_pv_power`, `sensor.inverter_battery_power` | state | V / W |
+| `sensor.inverter_grid_frequency`, `..._battery_voltage`, `..._battery_current`, `..._inverter_temperature`, `..._dc_temperature` | state | diagnostic |
+| `sensor.inverter_outage_since` | state | timestamp of the current outage start |
+| `event.inverter_event` | event | available whenever the bot is online (also while the inverter is offline) |
+| `sensor.inverter_outage_today`, `sensor.inverter_outages_today` | stats | minutes / count, reset at midnight |
+| `sensor.inverter_outage_7_days`, `sensor.inverter_outage_30_days` | stats | minutes, same calendar-day windows as `/stats` |
+| `sensor.inverter_no_data_today` | stats | minutes, diagnostic |
+| `sensor.inverter_battery_runtime`, `sensor.inverter_battery_empty_at` | stats | forecast (same as "Smart forecast"); unknown on grid |
+
+Live-state entities expire after 120 s without updates. All entities except the event become unavailable when
+either the bot or the inverter is offline.
+
+### Event types
+
+| `event_type` | Fields |
+|---|---|
+| `outage` | `ts`, `since`, `soc`, `previous_duration_s` (how long the grid had been available; may be null) |
+| `restore` | `ts`, `since`, `soc`, `previous_duration_s` (outage length; may be null) |
+| `battery_threshold` | `ts`, `threshold` (e.g. 30), `soc` |
+| `inverter_lost` | `ts` |
+| `inverter_restored` | `ts` |
+| `bot_online` | `ts`, `offline_duration_s` (null on first launch) |
+
+Events are sent at exactly the same moments as the corresponding Telegram alerts.
+
+Check with:
+
+```bash
+mosquitto_sub -h <broker> -u <user> -P <pass> -t 'marstek-bot/#' -t 'homeassistant/device/marstek_tg_bot_inverter/config' -v
+```
+
+---
+
 ## Architecture
 
 ```
@@ -176,7 +279,14 @@ src/main/kotlin/com/mthkr/
 │   └── InverterSnapshot.kt          ← Register 201..234 decoding
 ├── monitor/
 │   ├── InverterMonitor.kt           ← Polling loop, outage detection, alerts
+│   ├── MonitorListener.kt           ← Structured monitor events (used by HA)
 │   └── GridState.kt
+├── ha/
+│   ├── HaMqttPublisher.kt           ← HA publishing schedule, events (MonitorListener)
+│   ├── MqttConnection.kt            ← Paho MQTT client: last will, reconnect, buffer
+│   ├── HaDiscovery.kt               ← Device discovery JSON (pure)
+│   ├── HaPayloads.kt                ← State / stats / event JSON (pure)
+│   └── HaTopics.kt
 ├── db/
 │   ├── InverterStateRepository.kt   ← inverter_grid_intervals table (outage history)
 │   └── BotOnlineRepository.kt       ← last-online timestamp

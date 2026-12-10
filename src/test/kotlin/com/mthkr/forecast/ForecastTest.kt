@@ -14,6 +14,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.math.roundToInt
 
 private val ZONE = ZoneId.of("Europe/Kyiv")
 private const val MIN = 60_000L
@@ -261,6 +262,33 @@ class ForecastServiceTest {
         for (i in 0 until 36) r.insert(sample(at(5, 18) + i * 5 * MIN, 80, 1000.0))
         val text = service(r, snap(60, 300, 2.0), GridState.DISCONNECTED, at(6, 12)).smartForecast()
         assertTrue(text.startsWith("Smart forecast based on 1 day data.\nEstimated time left: "), text)
+        val e = assertNotNull(service(r, snap(60, 300, 2.0), GridState.DISCONNECTED, at(6, 12)).estimate())
+        assertTrue(e.smart)
+        assertTrue(text.contains("Estimated time left: ${formatDuration(e.timeLeftMs)}"), text)
+    }
+
+    @Test
+    fun `estimate is null when there is no forecast`() {
+        val now = at(6, 20)
+        assertNull(service(repo(), null, GridState.DISCONNECTED, now).estimate())
+        assertNull(service(repo(), snap(99, 65535, -0.7, gridV = 230.0), GridState.CONNECTED, now).estimate())
+        assertNull(service(repo(), snap(60, 900, -20.0), null, now).estimate())
+        assertNull(service(repo(), snap(12, 500, -10.0), GridState.DISCONNECTED, now).estimate())
+        assertNull(service(repo(), snap(60, 300, 2.0), GridState.DISCONNECTED, now).estimate()) // no history, charging
+    }
+
+    @Test
+    fun `estimate matches the text replies`() {
+        val r = repo()
+        val now = at(6, 20)
+        val constant = assertNotNull(service(r, snap(60, 900, -20.0), GridState.DISCONNECTED, now).estimate())
+        assertEquals(ForecastResult((4.8 * HOUR).toLong(), false, 1000.0, smart = false), constant)
+
+        for (day in listOf(4, 5)) for (i in 0 until 36) r.insert(sample(at(day, 18) + i * 5 * MIN, 80, 1000.0))
+        val smart = assertNotNull(service(r, snap(60, 900, -20.0), GridState.DISCONNECTED, now).estimate())
+        assertTrue(smart.smart)
+        assertEquals((4.8 * HOUR).toLong(), smart.timeLeftMs)
+        assertEquals(1000.0, smart.avgW, 0.5)
     }
 }
 
@@ -292,5 +320,10 @@ class ForecastRealDataTest {
         assertTrue(smart.contains("(learned)"), smart)
         println(smart)
         println(svc.currentUsage())
+
+        val e = assertNotNull(svc.estimate())
+        assertTrue(e.smart)
+        assertTrue(smart.contains("Estimated time left: ${if (e.capped) "> " else ""}${formatDuration(e.timeLeftMs)}"), smart)
+        assertTrue(smart.contains("Avg drain ${e.avgW.roundToInt()} W"), smart)
     }
 }

@@ -92,6 +92,22 @@ class InverterStateRepository(dbPath: String) {
         }
     }
 
+    /**
+     * Start of the ongoing outage: earliest DISCONNECTED start after the last time the grid was seen
+     * (spans no-data holes, e.g. bot downtime). Null if there is no such interval.
+     */
+    fun findOutageStart(): Long? = connect().use { conn ->
+        conn.createStatement().use { stmt ->
+            stmt.executeQuery(
+                """
+                SELECT MIN(start_ts) FROM inverter_grid_intervals
+                WHERE state = 'DISCONNECTED'
+                  AND start_ts >= COALESCE((SELECT MAX(end_ts) FROM inverter_grid_intervals WHERE state = 'CONNECTED'), 0)
+                """.trimIndent()
+            ).use { rs -> if (rs.next()) rs.getLong(1).takeIf { !rs.wasNull() } else null }
+        }
+    }
+
     fun findFirstStart(): Long? = connect().use { conn ->
         conn.createStatement().use { stmt ->
             stmt.executeQuery("SELECT MIN(start_ts) FROM inverter_grid_intervals").use { rs ->

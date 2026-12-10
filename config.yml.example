@@ -26,3 +26,16 @@ forecast:                         # Optional; values below are the defaults
 marstek:
   device-ip: "192.168.1.100"   # Static IP of Venus-A on LAN
   udp-port: 30000               # UDP port enabled in Marstek app
+
+mqtt:                             # Optional: publish to Home Assistant over MQTT (absent or enabled: false = off)
+  enabled: false
+  host: "192.168.1.10"            # Broker (e.g. the Mosquitto app on HAOS)
+  port: 1883
+  username: "inverter-bot"        # Dedicated MQTT login for the bot
+  password: "change-me"
+  client-id: "marstek-tg-bot"
+  base-topic: "marstek-bot"
+  discovery-prefix: "homeassistant"
+  device-name: "Inverter"         # HA entity ids are built from it (sensor.inverter_battery, ...)
+  state-interval-seconds: 30      # Live state publish interval
+  stats-interval-seconds: 300     # Stats + forecast publish interval
